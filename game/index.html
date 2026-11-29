@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>معامله‌گر روزانه</title>
+<style>
+  :root {
+    --bg: #0f1420; --panel: #182033; --text: #e8ecf4; --muted: #8a94a8;
+    --green: #22c55e; --red: #ef4444; --accent: #3b82f6; --grid: #26304a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: Tahoma, "Vazirmatn", system-ui, sans-serif;
+    display: flex; justify-content: center; padding: 16px;
+  }
+  .wrap { width: 100%; max-width: 820px; }
+  h1 { font-size: 1.4rem; margin: 0 0 12px; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px; }
+  .stat { background: var(--panel); border-radius: 10px; padding: 10px; }
+  .stat .k { color: var(--muted); font-size: .8rem; }
+  .stat .v { font-size: 1.15rem; font-weight: bold; margin-top: 4px; direction: ltr; text-align: right; }
+  canvas { width: 100%; height: 320px; background: var(--panel); border-radius: 10px; display: block; }
+  .controls { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  button {
+    flex: 1; min-width: 120px; padding: 14px; font-size: 1rem; font-family: inherit;
+    border: 0; border-radius: 10px; color: #fff; cursor: pointer; font-weight: bold;
+  }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  #buy { background: var(--green); } #sell { background: var(--red); } #start { background: var(--accent); }
+  .news { margin-top: 12px; background: var(--panel); border-radius: 10px; padding: 10px; min-height: 44px; color: var(--muted); }
+  .help { color: var(--muted); font-size: .85rem; margin-top: 12px; line-height: 1.8; }
+  .pos { color: var(--green); } .neg { color: var(--red); }
+  @media (max-width: 560px) { .stats { grid-template-columns: repeat(2, 1fr); } canvas { height: 240px; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>📈 معامله‌گر روزانه</h1>
+  <div class="stats">
+    <div class="stat"><div class="k">قیمت</div><div class="v" id="price">-</div></div>
+    <div class="stat"><div class="k">ارزش کل</div><div class="v" id="equity">-</div></div>
+    <div class="stat"><div class="k">سهام در دست</div><div class="v" id="shares">0</div></div>
+    <div class="stat"><div class="k">زمان باقی‌مانده</div><div class="v" id="time">60</div></div>
+  </div>
+  <canvas id="chart"></canvas>
+  <div class="controls">
+    <button id="buy" disabled>خرید (B)</button>
+    <button id="sell" disabled>فروش (S)</button>
+    <button id="start">شروع بازی</button>
+  </div>
+  <div class="news" id="news">با ۱۰٬۰۰۰ دلار شروع می‌کنی. ۶۰ ثانیه وقت داری بیشترین سود را بگیری!</div>
+  <div class="help">
+    بهترین رکورد: <b id="best">-</b><br>
+    خرید = همه پول نقد را سهام می‌خرد · فروش = همه سهام را می‌فروشد · هر معامله ۵ دلار کارمزد دارد.<br>
+    مراقب خبرها باش — قیمت را ناگهان بالا یا پایین می‌برند!
+  </div>
+</div>
+
+<script>
+(() => {
+  const START_CASH = 10000, FEE = 5, ROUND_SEC = 60, TICK_MS = 100;
+  const $ = id => document.getElementById(id);
+  const canvas = $('chart'), ctx = canvas.getContext('2d');
+  const fmt = n => '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+  const NEWS = [
+    { t: 'گزارش سود فصلی فراتر از انتظار بود! 🚀', d: +0.06 },
+    { t: 'مدیرعامل استعفا داد 😱', d: -0.07 },
+    { t: 'قرارداد بزرگ با یک شرکت فناوری امضا شد 🤝', d: +0.05 },
+    { t: 'نهاد ناظر تحقیقات جدیدی آغاز کرد ⚖️', d: -0.05 },
+    { t: 'بانک مرکزی نرخ بهره را کاهش داد 🏦', d: +0.04 },
+    { t: 'شایعه ورشکستگی رقیب اصلی منتشر شد 📰', d: +0.03 },
+    { t: 'محصول جدید با مشکل فنی روبرو شد 🐛', d: -0.04 },
+    { t: 'تحلیلگران رتبه سهم را کاهش دادند 📉', d: -0.03 },
+  ];
+
+  let state, timer = null;
+  let best = 0;
+  try { best = Number(localStorage.getItem('dayTraderBest')) || 0; } catch (e) {}
+
+  function reset() {
+    state = {
+      price: 100, prices: [100], cash: START_CASH, shares: 0,
+      ticks: 0, drift: 0, momentum: 0, trades: [], pendingNews: null,
+    };
+  }
+
+  function equity() { return state.cash + state.shares * state.price; }
+
+  function step() {
+    const s = state;
+    // تغییر تدریجی روند بازار
+    if (Math.random() < 0.02) s.drift = (Math.random() - 0.5) * 0.004;
+    let change = s.drift + (Math.random() - 0.5) * 0.012 + s.momentum;
+    s.momentum *= 0.85;
+    // خبر تصادفی
+    if (Math.random() < 0.012) {
+      const n = NEWS[Math.floor(Math.random() * NEWS.length)];
+      s.momentum += n.d / 6;
+      $('news').innerHTML = '📢 ' + n.t;
+      $('news').className = 'news ' + (n.d > 0 ? 'pos' : 'neg');
+    }
+    s.price = Math.max(1, s.price * (1 + change));
+    s.prices.push(s.price);
+    if (s.prices.length > 300) {
+      s.prices.shift();
+      s.trades.forEach(t => t.i--);
+      s.trades = s.trades.filter(t => t.i >= 0);
+    }
+    s.ticks++;
+    if (s.ticks * TICK_MS >= ROUND_SEC * 1000) endGame();
+    render();
+  }
+
+  function buy() {
+    const s = state;
+    if (!timer || s.cash <= FEE + s.price) return;
+    const qty = Math.floor((s.cash - FEE) / s.price);
+    s.cash -= qty * s.price + FEE;
+    s.shares += qty;
+    s.trades.push({ i: s.prices.length - 1, type: 'b' });
+    render();
+  }
+
+  function sell() {
+    const s = state;
+    if (!timer || s.shares === 0) return;
+    s.cash += s.shares * s.price - FEE;
+    s.shares = 0;
+    s.trades.push({ i: s.prices.length - 1, type: 's' });
+    render();
+  }
+
+  function start() {
+    reset();
+    $('news').textContent = 'بازار باز شد! 🔔';
+    $('news').className = 'news';
+    $('start').disabled = true;
+    $('buy').disabled = $('sell').disabled = false;
+    timer = setInterval(step, TICK_MS);
+    render();
+  }
+
+  function endGame() {
+    clearInterval(timer); timer = null;
+    if (state.shares > 0) { state.cash += state.shares * state.price - FEE; state.shares = 0; }
+    const final = state.cash, pnl = final - START_CASH;
+    let msg = `بازار بسته شد! ارزش نهایی: ${fmt(final)} — ` +
+      (pnl >= 0 ? `سود ${fmt(pnl)} 🎉` : `ضرر ${fmt(-pnl)} 😢`);
+    if (final > best) {
+      best = final; msg += ' — رکورد جدید! 🏆';
+      try { localStorage.setItem('dayTraderBest', String(best)); } catch (e) {}
+    }
+    $('news').textContent = msg;
+    $('news').className = 'news ' + (pnl >= 0 ? 'pos' : 'neg');
+    $('start').disabled = false; $('start').textContent = 'دوباره بازی کن';
+    $('buy').disabled = $('sell').disabled = true;
+    render();
+  }
+
+  function render() {
+    const s = state;
+    const eq = equity();
+    $('price').textContent = fmt(s.price);
+    $('equity').textContent = fmt(eq);
+    $('equity').className = 'v ' + (eq >= START_CASH ? 'pos' : 'neg');
+    $('shares').textContent = s.shares;
+    $('time').textContent = Math.max(0, ROUND_SEC - Math.floor(s.ticks * TICK_MS / 1000));
+    $('best').textContent = best ? fmt(best) : '-';
+    drawChart();
+  }
+
+  function drawChart() {
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
+      canvas.width = w * dpr; canvas.height = h * dpr;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    const p = state.prices;
+    const min = Math.min(...p) * 0.995, max = Math.max(...p) * 1.005;
+    const pad = 10;
+    const x = i => pad + (i / 299) * (w - pad * 2);
+    const y = v => h - pad - ((v - min) / (max - min || 1)) * (h - pad * 2);
+
+    ctx.strokeStyle = '#26304a'; ctx.lineWidth = 1;
+    for (let g = 1; g < 4; g++) {
+      ctx.beginPath(); ctx.moveTo(0, h * g / 4); ctx.lineTo(w, h * g / 4); ctx.stroke();
+    }
+    const up = p[p.length - 1] >= p[0];
+    ctx.strokeStyle = up ? '#22c55e' : '#ef4444'; ctx.lineWidth = 2;
+    ctx.beginPath();
+    p.forEach((v, i) => i ? ctx.lineTo(x(i), y(v)) : ctx.moveTo(x(i), y(v)));
+    ctx.stroke();
+
+    state.trades.forEach(t => {
+      ctx.fillStyle = t.type === 'b' ? '#22c55e' : '#ef4444';
+      ctx.beginPath(); ctx.arc(x(t.i), y(p[t.i]), 6, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#fff'; ctx.font = 'bold 9px sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText(t.type === 'b' ? 'B' : 'S', x(t.i), y(p[t.i]) + 3);
+    });
+  }
+
+  $('buy').onclick = buy;
+  $('sell').onclick = sell;
+  $('start').onclick = start;
+  document.addEventListener('keydown', e => {
+    const k = e.key.toLowerCase();
+    if (k === 'b' || k === 'ذ') buy();
+    if (k === 's' || k === 'س') sell();
+    if (k === ' ' && !timer) { e.preventDefault(); start(); }
+  });
+  window.addEventListener('resize', drawChart);
+
+  reset(); render();
+})();
+</script>
+</body>
+</html>
